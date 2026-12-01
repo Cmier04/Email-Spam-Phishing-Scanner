@@ -43,3 +43,17 @@ test("shows fallback explanation when AI model is unavailable", () => {
   assert.match(summary.note, /Learning guidance based on your comparison/);
   assert.equal(summary.whyItMattered, "Measured values are accurate.");
 });
+
+test("strict Qwen failure keeps the measured scores and says the text is not from Qwen", () => {
+  const summary = buildLearningSummary(changes, {
+    ...apiResponse,
+    ai_mode: "require_qwen",
+    learning_summary: null,
+    summary_error: "Qwen required for learning explanation, but it failed (invalid_ai_response). No fallback was used.",
+  });
+  assert.equal(summary.originalProbability, "90.00%");
+  assert.equal(summary.modifiedProbability, "80.00%");
+  assert.match(summary.note, /invalid_ai_response/);
+  assert.match(summary.note, /not by Qwen/);
+  assert.equal(summary.isBackendExplanation, false);
+});

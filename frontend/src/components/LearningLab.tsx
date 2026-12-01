@@ -1241,7 +1241,9 @@ function LearningLab({
                 </h3>
               </div>
               <p className="mt-2 text-xs leading-6 text-[#657087]">
-                {changesWhyItMattered}
+                {learningSummary.isBackendExplanation
+                  ? learningSummary.whyItMattered
+                  : changesWhyItMattered}
               </p>
             </section>
 

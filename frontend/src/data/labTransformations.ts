@@ -59,8 +59,9 @@ export function getOriginalPartValue(email: Email, part: EmailPart): string {
   }
 }
 
-// Three controlled, non-sendable learning examples per component. Only the
-// existing neutral subject/body/request options use Qwen; the other examples
+// Three controlled, non-sendable learning examples per component. All three
+// subject, body and request options are written by Qwen from the original email
+// (the `value` below is only a preview / offline default); the other components
 // are predictable, reserved-domain or display-only educational comparisons.
 export function getLabOptions(part: EmailPart, email: Email): LabChange[] {
   const add = (

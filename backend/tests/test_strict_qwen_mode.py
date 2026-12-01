@@ -42,7 +42,8 @@ class StrictQwenTests(unittest.TestCase):
         self.assertIn("No fallback was used", err.exception.detail)
         self.assertIn("disabled", err.exception.detail)
 
-    def test_summary_failure_stops_even_after_a_successful_rewrite(self):
+    def test_summary_failure_keeps_scores_and_reports_error_without_fallback_text(self):
+        """A bad explanation must not erase the measured comparison (it did before)."""
         with tempfile.TemporaryDirectory() as temp:
             model = Path(temp) / "mock.gguf"
             model.write_bytes(b"mock")
@@ -55,11 +56,35 @@ class StrictQwenTests(unittest.TestCase):
                 patch("app.services.local_ai_summary_service._WORKER.generate", side_effect=reply),
                 patch("app.services.learning_lab_service.classify_email_detailed", side_effect=self.classify),
             ):
-                with self.assertRaises(HTTPException) as err:
-                    what_if(self.request())
-        self.assertEqual(err.exception.status_code, 503)
-        self.assertIn("learning explanation", err.exception.detail)
-        self.assertIn("invalid_ai_response", err.exception.detail)
+                result = what_if(self.request())
+        self.assertEqual(result.modified_malicious_probability, 80)
+        self.assertEqual(result.applied_transformations[0].generation_method, "local_ai")
+        self.assertIsNone(result.learning_summary)  # never prepared text posing as Qwen
+        self.assertIn("learning explanation", result.summary_error)
+        self.assertIn("invalid_ai_response", result.summary_error)
+        self.assertIn("No fallback was used", result.summary_error)
+
+    def test_summary_is_retried_once_before_failing(self):
+        with tempfile.TemporaryDirectory() as temp:
+            model = Path(temp) / "mock.gguf"
+            model.write_bytes(b"mock")
+            settings = LocalAISettings(True, model, -1, 2, 5, 5)
+            calls = []
+            def reply(_settings, payload):
+                if payload.get("_task") == "rewrite":
+                    return REWRITE
+                calls.append(payload.get("_retry"))
+                return "{\"explanation\": \"cut off mid" if len(calls) == 1 else EXPLANATION
+            with (
+                patch("app.services.local_ai_rewrite_service.get_local_ai_settings", return_value=settings),
+                patch("app.services.local_ai_summary_service.get_local_ai_settings", return_value=settings),
+                patch("app.services.local_ai_summary_service._WORKER.generate", side_effect=reply),
+                patch("app.services.learning_lab_service.classify_email_detailed", side_effect=self.classify),
+            ):
+                result = what_if(self.request())
+        self.assertEqual(calls, [None, True])
+        self.assertEqual(result.learning_summary.source, "local_ai")
+        self.assertIsNone(result.summary_error)
 
     def test_strict_success_uses_qwen_and_exposes_duration(self):
         with tempfile.TemporaryDirectory() as temp:

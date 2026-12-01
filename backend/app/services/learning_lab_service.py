@@ -18,10 +18,11 @@ from app.services.demo_email_service import (
     get_demo_experiment_email,
     is_demo_email_id,
 )
+from app.services.email_theme import Theme, detect_theme, describe_email
 from app.services.gmail_service import get_message_by_id, parse_message
 from app.services.learning_summary_service import build_dynamic_summary
 from app.services.local_ai_summary_service import enrich_learning_summary
-from app.services.local_ai_rewrite_service import generate_educational_rewrite
+from app.services.local_ai_rewrite_service import _TASKS as _REWRITE_TASKS, generate_educational_rewrite
 
 
 class LearningLabValidationError(ValueError):
@@ -54,6 +55,29 @@ class TransformationApplication:
     ai_duration_ms: float | None = None
 
 
+_THEME_KEY = "_lab_theme"
+
+
+def _theme_of(email: dict) -> Theme:
+    """Theme of the ORIGINAL email, so wording stays on-topic after earlier edits."""
+    theme = email.get(_THEME_KEY)
+    if isinstance(theme, Theme):
+        return theme
+    return detect_theme(email.get("subject", ""), email.get("body", ""))
+
+
+def _themed_subject(template: Callable[[Theme], str]) -> Callable[[dict], "TransformationApplication"]:
+    def apply(email: dict) -> TransformationApplication:
+        return _set_subject(template(_theme_of(email)))(email)
+    return apply
+
+
+def _themed_body(template: Callable[[Theme], str]) -> Callable[[dict], "TransformationApplication"]:
+    def apply(email: dict) -> TransformationApplication:
+        return _set_body(template(_theme_of(email)))(email)
+    return apply
+
+
 def _set_subject(value: str) -> Callable[[dict], TransformationApplication]:
     def apply(email: dict) -> TransformationApplication:
         email["subject"] = value
@@ -78,7 +102,7 @@ def _subject_format(email: dict) -> TransformationApplication:
 
 
 def _subject_wording(email: dict) -> TransformationApplication:
-    email["subject"] = "A note about your account"
+    email["subject"] = f"A note about {_theme_of(email).about}"
     return TransformationApplication(
         True,
         "The subject was rewritten as a neutral example.",
@@ -87,10 +111,22 @@ def _subject_wording(email: dict) -> TransformationApplication:
 
 
 def _body_rephrase(email: dict) -> TransformationApplication:
-    email["body"] = (
-        "We noticed a recent change associated with your account. "
-        "Review your account through the service you normally use."
-    )
+    theme = _theme_of(email)
+    if theme.key == "account":
+        email["body"] = (
+            "We noticed a recent change associated with your account. "
+            "Review your account through the service you normally use."
+        )
+    elif theme.key == "general":
+        email["body"] = (
+            "This message is shown here as a calm example. "
+            "If it was unexpected, review it through a source you already trust."
+        )
+    else:
+        email["body"] = (
+            f"This message is about {theme.about}. "
+            "If it was unexpected, review it through a source you already trust."
+        )
     return TransformationApplication(
         True,
         "The message was rewritten as a neutral example.",
@@ -123,18 +159,25 @@ def _replace_greeting(email: dict, greeting: str = "Hello,") -> TransformationAp
     )
 
 
+_ACTION_WORDS = re.compile(
+    r"\b(please|must|verify|update|click|open|review|confirm|send|pay|"
+    r"within\s+\d+|immediately|reply|call|reset|log\s?in|sign\s?in|download|"
+    r"provide|submit|claim)\b",
+    flags=re.IGNORECASE,
+)
+
+
 def _find_requested_sentence(body: str) -> re.Match | None:
-    sentences = list(re.finditer(r"[^.!?\r\n]+(?:[.!?]+|$)", body))
-    action_pattern = re.compile(
-        r"\b(please|must|verify|update|click|open|review|confirm|send|pay|"
-        r"within\s+\d+|immediately)\b",
-        flags=re.IGNORECASE,
-    )
-    matches = [
-        sentence for sentence in sentences
-        if action_pattern.search(sentence.group())
-    ]
-    return matches[0] if len(matches) == 1 else None
+    """The first sentence that asks the reader to do something, if any.
+
+    Real emails often contain several requests (or none), so requiring exactly
+    one made this edit fail on most of them. The first request is a reasonable,
+    predictable target; callers say which one was used.
+    """
+    for sentence in re.finditer(r"[^.!?\r\n]+(?:[.!?]+|$)", body):
+        if sentence.group().strip() and _ACTION_WORDS.search(sentence.group()):
+            return sentence
+    return None
 
 
 def _request_with(text: str) -> Callable[[dict], TransformationApplication]:
@@ -143,30 +186,62 @@ def _request_with(text: str) -> Callable[[dict], TransformationApplication]:
     return apply
 
 
+def _append_to_body(email: dict, text: str) -> None:
+    body = email["body"].rstrip()
+    email["body"] = f"{body}\n\n{text}" if body else text
+
+
 def _replace_request(email: dict, replacement_text: str | None = None) -> TransformationApplication:
     body = email["body"]
     sentence = _find_requested_sentence(body)
-    if sentence is None:
-        return TransformationApplication(
-            False,
-            "A single unambiguous requested-action sentence could not be identified.",
-        )
+    theme = _theme_of(email)
     replacement = replacement_text or (
         "If this activity was unexpected, review your account using the official service."
+        if theme.key == "account"
+        else "If this was unexpected, review it using a source you already trust."
     )
+    if sentence is None:
+        # Nothing asks the reader to act, so there is nothing to replace; add the
+        # calm guidance at the end instead and say so.
+        _append_to_body(email, replacement.strip())
+        return TransformationApplication(
+            True,
+            "No requested-action sentence was found, so the calmer request was added to the end of the message.",
+            replacement.strip(),
+        )
     email["body"] = (
         body[:sentence.start()] + replacement.lstrip() + body[sentence.end():]
     )
     return TransformationApplication(
         True,
-        "One clearly identifiable requested-action sentence was replaced.",
+        "The first requested-action sentence was replaced.",
         replacement.strip(),
     )
 
 
-# Qwen rewrites only the allowlisted text transformations. All others remain
-# deterministic so changing display metadata never invokes a generative model.
-_AI_REWRITE_IDS = frozenset({"subject-wording", "body-rephrase", "request-rephrase"})
+# Qwen rewrites every allowlisted subject / body / request variant (neutral,
+# time-pressure and low-pressure styles). All other parts stay deterministic so
+# changing display metadata never invokes a generative model. The themed fixed
+# wording above is used only when Qwen is unavailable and strict mode is off.
+_AI_REWRITE_IDS = frozenset(_REWRITE_TASKS)
+
+_REWRITE_MESSAGES = {
+    "neutral": {
+        "subject": "The subject was rewritten as a calmer example.",
+        "body": "The message was rewritten as a calmer example.",
+        "request": "The requested action was rewritten with independent-verification advice.",
+    },
+    "pressure": {
+        "subject": "The subject was rewritten with a time-pressure cue, as a training example.",
+        "body": "The message was rewritten with a time-pressure cue, as a training example.",
+        "request": "The requested action was rewritten with a time-pressure cue, as a training example.",
+    },
+    "reassuring": {
+        "subject": "The subject was rewritten as a calm, informational example.",
+        "body": "The message was rewritten as a calm, low-pressure example.",
+        "request": "The requested action was rewritten to encourage independent verification.",
+    },
+}
 
 
 def _apply_local_rewrite(
@@ -179,21 +254,25 @@ def _apply_local_rewrite(
     if transformation_id not in _AI_REWRITE_IDS:
         return definition.apply(modified)
 
+    part = _REWRITE_TASKS[transformation_id][0]  # subject | body | request
+    style = _REWRITE_TASKS[transformation_id][4]
     requested_sentence = None
-    if transformation_id == "request-rephrase":
+    if part == "request":
         requested_sentence = _find_requested_sentence(modified["body"])
         if requested_sentence is None:
+            # Nothing to rewrite: the fixed calm sentence is appended instead.
             return definition.apply(modified)
         source_text = requested_sentence.group().strip()
-    elif transformation_id == "subject-wording":
+    elif part == "subject":
         source_text = original["subject"]
     else:
-        source_text = original["body"]
+        source_text = original["body"] if original["body"].strip() else original["subject"]
 
     ai = generate_educational_rewrite(
         transformation_id,
         text=source_text,
-        subject_context=original["subject"] if transformation_id != "subject-wording" else "",
+        subject_context=original["subject"] if part != "subject" else "",
+        theme_label=_theme_of(modified).label,
     )
     if ai.text is None:
         if require_qwen:
@@ -201,29 +280,20 @@ def _apply_local_rewrite(
         fallback = definition.apply(modified)
         return replace(fallback, generation_method="fallback", fallback_reason=ai.fallback_reason)
 
-    if transformation_id == "subject-wording":
+    message = _REWRITE_MESSAGES[style][part]
+    if part == "subject":
         modified["subject"] = ai.text
-        return TransformationApplication(
-            True, "The subject was rewritten as a calmer example.",
-            ai.text, generation_method="local_ai", ai_duration_ms=ai.ai_duration_ms,
-        )
-    if transformation_id == "body-rephrase":
+    elif part == "body":
         modified["body"] = ai.text
-        return TransformationApplication(
-            True, "The message was rewritten as a calmer example.",
-            ai.text, generation_method="local_ai", ai_duration_ms=ai.ai_duration_ms,
+    else:
+        # Preserve all other sentences when editing the identified action request.
+        assert requested_sentence is not None
+        body = modified["body"]
+        modified["body"] = (
+            body[:requested_sentence.start()] + ai.text + body[requested_sentence.end():]
         )
-    # Preserve all other sentences when editing the identified action request.
-    assert requested_sentence is not None
-    body = modified["body"]
-    modified["body"] = (
-        body[:requested_sentence.start()]
-        + ai.text
-        + body[requested_sentence.end():]
-    )
     return TransformationApplication(
-        True, "The requested action was rewritten with independent-verification advice.",
-        ai.text, generation_method="local_ai", ai_duration_ms=ai.ai_duration_ms,
+        True, message, ai.text, generation_method="local_ai", ai_duration_ms=ai.ai_duration_ms,
     )
 
 
@@ -297,20 +367,22 @@ TRANSFORMATIONS: dict[str, TransformationDefinition] = {
     "sender-unusual-domain": TransformationDefinition("sender_address", False, _domain_with("notice@unverified-alerts.example")),
     "sender-domain": TransformationDefinition("sender_address", False, _sender_domain),
     "sender-support-domain": TransformationDefinition("sender_address", False, _domain_with("support@service-help.example")),
-    "subject-urgent": TransformationDefinition("subject", True, _set_subject("Action requested today: account notice")),
+    "subject-urgent": TransformationDefinition("subject", True, _themed_subject(lambda t: f"Action requested today: {t.noun}")),
     "subject-format": TransformationDefinition("subject", True, _subject_format),
     "subject-wording": TransformationDefinition("subject", True, _subject_wording),
-    "subject-informative": TransformationDefinition("subject", True, _set_subject("Account information for your records")),
+    "subject-informative": TransformationDefinition("subject", True, _themed_subject(lambda t: f"{t.topic.capitalize()} information for your records")),
     "greeting-impersonal": TransformationDefinition("greeting", True, _greeting_with("Dear Customer,")),
     "greeting-generic": TransformationDefinition("greeting", True, _replace_greeting),
     "greeting-friendly": TransformationDefinition("greeting", True, _greeting_with("Hello there,")),
-    "body-pressure": TransformationDefinition("body", True, _set_body(
-        "This example account notice asks for quick attention. Unexpected requests should always be checked through a trusted source."
-    )),
+    "body-pressure": TransformationDefinition("body", True, _themed_body(lambda t: (
+        f"This example {t.noun} asks for quick attention. "
+        "Unexpected requests should always be checked through a trusted source."
+    ))),
     "body-rephrase": TransformationDefinition("body", True, _body_rephrase),
-    "body-reassuring": TransformationDefinition("body", True, _set_body(
-        "This is a sample account update for your records. If it was unexpected, check directly with the service you normally use."
-    )),
+    "body-reassuring": TransformationDefinition("body", True, _themed_body(lambda t: (
+        f"This is a sample {t.update} for your records. "
+        "If it was unexpected, check directly with the service you normally use."
+    ))),
     "request-pressure": TransformationDefinition("request", True, _request_with(
         "Please review this unexpected notice promptly, and verify it independently."
     )),
@@ -388,6 +460,7 @@ def run_what_if_experiment(
         source = "gmail"
         original = parse_message(get_message_by_id(email_id))
     modified = deepcopy(original)
+    modified[_THEME_KEY] = detect_theme(original.get("subject", ""), original.get("body", ""))
     original_result = classify_email_detailed(original["subject"], original["body"])
 
     results: list[AppliedTransformation] = []
@@ -434,6 +507,7 @@ def run_what_if_experiment(
 
     modified_result = classify_email_detailed(modified["subject"], modified["body"])
     learning_summary = None
+    summary_error: str | None = None
     if include_summary:
         # Preserve verified explanation; optional local AI only
         # adds educational wording and can never replace model predictions.
@@ -447,9 +521,20 @@ def run_what_if_experiment(
                 original_result["classification"] != modified_result["classification"]
             ),
         )
-        learning_summary = enrich_learning_summary(dynamic_summary)
+        context = {
+            **{key: value for key, value in describe_email(original).items()},
+            "warning_signs_after_changes": describe_email(modified)["warning_signs_present"],
+        }
+        learning_summary = enrich_learning_summary(dynamic_summary, context)
         if ai_mode == "require_qwen" and learning_summary.source != "local_ai":
-            raise QwenRequiredError("learning explanation", learning_summary.fallback_reason or "generation_failed")
+            # Strict mode still never shows prepared text as if Qwen wrote it, but a
+            # failed explanation must not throw away the measured comparison: the
+            # scores come from the classifier, not from Qwen. Report the failure
+            # next to the real results instead of replacing them with an error.
+            summary_error = str(
+                QwenRequiredError("learning explanation", learning_summary.fallback_reason or "generation_failed")
+            )
+            learning_summary = None
     return WhatIfResponse(
         email_id=email_id,
         ai_mode=ai_mode,
@@ -474,4 +559,5 @@ def run_what_if_experiment(
         modified_values=modified_values,
         warnings=warnings,
         learning_summary=learning_summary,
+        summary_error=summary_error,
     )

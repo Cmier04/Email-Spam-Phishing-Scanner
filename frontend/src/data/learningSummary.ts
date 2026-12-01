@@ -163,7 +163,9 @@ export function buildLearningSummary(
         ? takeaways
         : ["Verify unexpected email requests independently before following instructions or sharing information."],
     isBackendExplanation: Boolean(backend),
-    note: backend?.source === "local_ai"
+    note: response.summary_error
+      ? `${response.summary_error} The scores and changes above come from the classifier and are still valid; the explanation shown here was written by the app, not by Qwen.`
+      : backend?.source === "local_ai"
       ? "AI-generated learning guidance. It may be incomplete; always review the original message and verify unexpected requests independently."
       : "Learning guidance based on your comparison. Detection results are estimates, not a guarantee that an email is safe or harmful.",
   };

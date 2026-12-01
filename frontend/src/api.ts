@@ -108,6 +108,8 @@ export type WhatIfResponse = {
   modified_values: Record<string, string>;
   warnings: string[];
   learning_summary?: BackendLearningSummary | null;
+  /** Strict Qwen mode only: the AI explanation failed; the scores above are still valid. */
+  summary_error?: string | null;
 };
 
 export class ApiError extends Error {
@@ -405,6 +407,7 @@ function isWhatIfResponse(value: unknown): value is WhatIfResponse {
     Object.values(value.modified_values).every(
       (field) => typeof field === "string"
     ) &&
+    (value.summary_error === undefined || value.summary_error === null || typeof value.summary_error === "string") &&
     Array.isArray(value.warnings) &&
     value.warnings.every(
       (warning) => typeof warning === "string"

@@ -174,3 +174,6 @@ class WhatIfResponse(BaseModel):
     modified_values: dict[str, str]
     warnings: list[str]
     learning_summary: LearningSummary | None = None
+    # Set only in strict Qwen mode when the AI explanation failed. The measured
+    # scores above remain valid; no prepared text is substituted for Qwen's.
+    summary_error: str | None = None

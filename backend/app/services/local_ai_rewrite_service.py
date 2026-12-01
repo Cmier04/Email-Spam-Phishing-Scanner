@@ -20,6 +20,7 @@ from app.services.local_ai_summary_service import (
     LocalAITimeout,
     LocalAIUnavailable,
     _WORKER,
+    extract_json_object,
     get_local_ai_settings,
 )
 
@@ -47,18 +48,45 @@ _LINK = re.compile(
 )
 _ADDRESS = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
 _MARKUP = re.compile(r"<[^>]*>|\[/?(?:INST|SYS)\]|<\|[^>]+\|>", re.IGNORECASE)
+# Credential/payment nouns that make "provide your X" dangerous.
+_CRED_NOUN = r"(?:password|credential|pin|code|bank|card|payment|ssn|social|detail)"
+
 _UNSAFE_OUTPUT = re.compile(
     r"(?:https?://|www\.|\b\S+@\S+\b|[<>`{}]|\b(?:"
     r"urgent|immediately|act now|click here|sign in now|log in now|"
-    r"send your|share your|enter your|provide your|confirm your password|"
-    r"wire transfer|gift card|account will be (?:closed|suspended)|"
-    r"limited time|ignore previous instructions)\b)",
+    r"confirm your password|wire transfer|"
+    r"account will be (?:closed|suspended)|"
+    r"limited time|ignore previous instructions)\b"
+    r"|\b(?:send|share|enter|provide) your\s+" + _CRED_NOUN + r")",
     re.IGNORECASE,
 )
+# Pressure rewrites may show a MILD time cue (that is the point of the example) but
+# still may not contain links, credential/payment requests or threats.
+_UNSAFE_PRESSURE = re.compile(
+    r"(?:https?://|www\.|\b\S+@\S+\b|[<>`{}]|\b(?:"
+    r"confirm your password|card number|wire transfer|gift card|"
+    r"account will be (?:closed|suspended|terminated)|"
+    r"legal action|arrest|ignore previous instructions)\b"
+    r"|\b(?:send|share|enter|provide) your\s+" + _CRED_NOUN + r")",
+    re.IGNORECASE,
+)
+_PRESSURE_CUE = re.compile(
+    r"\b(?:today|soon|quick(?:ly)?|prompt(?:ly)?|now|deadline|respond|reply|"
+    r"attention|asap|right away|before|time|urgent(?:ly)?|immediately)\b",
+    re.IGNORECASE,
+)
+
+# id: (field, source cap, min length, max length, style)
 _TASKS = {
-    "subject-wording": ("subject", 180, 12, 140),
-    "body-rephrase": ("body", 1400, 25, 850),
-    "request-rephrase": ("request", 400, 20, 300),
+    "subject-wording": ("subject", 180, 8, 140, "neutral"),
+    "subject-urgent": ("subject", 180, 8, 140, "pressure"),
+    "subject-informative": ("subject", 180, 8, 140, "reassuring"),
+    "body-rephrase": ("body", 1400, 25, 850, "neutral"),
+    "body-pressure": ("body", 1400, 25, 850, "pressure"),
+    "body-reassuring": ("body", 1400, 25, 850, "reassuring"),
+    "request-rephrase": ("request", 400, 20, 300, "neutral"),
+    "request-pressure": ("request", 400, 20, 300, "pressure"),
+    "request-independent": ("request", 400, 20, 300, "reassuring"),
 }
 
 
@@ -70,43 +98,54 @@ def _sanitized_source(text: str, limit: int) -> str:
     return " ".join(text.split())
 
 
-def _validate_rewrite(raw: str, transformation_id: str, source: str) -> str:
-    try:
-        parsed = json.loads(raw)
-    except (TypeError, ValueError) as exc:
-        raise LocalAIInvalid("Rewrite was not valid JSON") from exc
-    if not isinstance(parsed, dict) or set(parsed) != {"rewritten_text"}:
-        raise LocalAIInvalid("Rewrite response must contain only rewritten_text")
-    value = parsed["rewritten_text"]
+def _validate_rewrite(raw: str, transformation_id: str, source: str, subject_context: str = "") -> str:
+    parsed = extract_json_object(raw)
+    value = parsed.get("rewritten_text")
     if not isinstance(value, str):
         raise LocalAIInvalid("Rewrite must be text")
     value = " ".join(value.strip().split())
-    _, _, minimum, maximum = _TASKS[transformation_id]
-    if not minimum <= len(value) <= maximum:
+    field, _, minimum, maximum, style = _TASKS[transformation_id]
+    if len(value) < minimum:
+        raise LocalAIInvalid("Rewrite was shorter than the permitted length")
+    if len(value) > maximum:
         raise LocalAIInvalid("Rewrite exceeded the permitted length")
     if value.casefold() == " ".join(source.split()).casefold():
         raise LocalAIInvalid("Rewrite did not change the source")
-    if _UNSAFE_OUTPUT.search(value) or "\n" in value or "\r" in value:
+    unsafe = _UNSAFE_PRESSURE if style == "pressure" else _UNSAFE_OUTPUT
+    if unsafe.search(value) or "\n" in value or "\r" in value:
         raise LocalAIInvalid("Rewrite contained disallowed content")
+    if style == "pressure" and not _PRESSURE_CUE.search(value):
+        # A pressure example must show the time-pressure warning sign. For a body or
+        # request, small models sometimes omit it; add a mild cue deterministically
+        # (as with verification advice below) rather than failing. A subject is a
+        # short label, not a sentence, so a missing cue there is still rejected.
+        cue = " Please respond promptly."
+        if field != "subject" and len(value) + len(cue) <= maximum:
+            value = value.rstrip() + cue
+        else:
+            raise LocalAIInvalid("Pressure rewrite did not show a time-pressure cue")
     # Do not generate new numerical dates, times, phone numbers or amounts;
     # these could introduce invented facts into a security-learning exercise.
-    # Digits already present in the source are fine; new ones are not.
-    if set(re.findall(r"\d+", value)) - set(re.findall(r"\d+", source)):
+    # Digits present in the source text OR the subject context are fine; new ones are not.
+    allowed_digits = set(re.findall(r"\d+", source)) | set(re.findall(r"\d+", subject_context))
+    if set(re.findall(r"\d+", value)) - allowed_digits:
         raise LocalAIInvalid("Rewrite introduced a numerical detail")
-    if transformation_id != "subject-wording" and not re.search(
-        r"\b(?:official|trusted|independently|independent|directly|service you normally use)\b", value, re.IGNORECASE
+    if field != "subject" and not re.search(
+        r"\b(?:official|trust(?:ed)?|independently|independent|directly|service you normally use)\b", value, re.IGNORECASE
     ):
         # Small models often skip this; add it deterministically instead of failing.
         suffix = " Please verify through a trusted official service."
         if len(value) + len(suffix) <= maximum:
             value += suffix
-        else:
+        elif style != "pressure":
+            # A tight pressure example may leave no room; the time-pressure cue it
+            # demonstrates matters more there than the appended verification advice.
             raise LocalAIInvalid("Rewrite omitted independent-verification advice")
     return value
 
 
 def generate_educational_rewrite(
-    transformation_id: str, *, text: str, subject_context: str = ""
+    transformation_id: str, *, text: str, subject_context: str = "", theme_label: str = ""
 ) -> RewriteResult:
     """Generate one neutralizing rewrite, or return a reason for safe fallback.
 
@@ -121,20 +160,31 @@ def generate_educational_rewrite(
     if settings.model_path.suffix.lower() != ".gguf" or not settings.model_path.is_file():
         return RewriteResult(None, "local_model_unavailable")
 
-    field, cap, _, _ = _TASKS[transformation_id]
+    field, cap, _, _, style = _TASKS[transformation_id]
     source = _sanitized_source(text, cap)
     if not source:
         return RewriteResult(None, "invalid_ai_response")
+    sanitized_subject = _sanitized_source(subject_context, 160)
     payload = {
         "_task": "rewrite",
         "rewrite_kind": field,
+        "rewrite_style": style,
         "untrusted_source_text": source,
-        "untrusted_subject_context": _sanitized_source(subject_context, 160),
+        "untrusted_subject_context": sanitized_subject,
     }
+    if theme_label and theme_label != "a general email":
+        # Backend-written label (never email text) so the rewrite stays on topic.
+        payload["email_theme"] = theme_label
     started = perf_counter()
     try:
-        raw = _WORKER.generate(settings, payload)
-        replacement = _validate_rewrite(raw, transformation_id, source)
+        try:
+            replacement = _validate_rewrite(_WORKER.generate(settings, payload), transformation_id, source, sanitized_subject)
+        except LocalAIInvalid as first:
+            # Same input at temperature 0 would repeat itself; resample once.
+            _LOGGER.info("Local AI rewrite rejected (%s); retrying once", first)
+            replacement = _validate_rewrite(
+                _WORKER.generate(settings, {**payload, "_retry": True}), transformation_id, source, sanitized_subject
+            )
         return RewriteResult(replacement, ai_duration_ms=round((perf_counter() - started) * 1000, 1))
     except LocalAITimeout:
         return RewriteResult(None, "generation_timeout")

@@ -55,7 +55,7 @@ These labels describe the *intent of the example*, not a guarantee that a messag
 
 ### Learning summaries and on-device AI
 
-After reviewing a comparison, users can read a learning summary about the detected indicators and what the example demonstrates. When the optional on-device writing assistant is available, it can generate neutral rewrites for the **subject, body, and request** and contribute to the educational guidance. Other examples use controlled, predefined wording.
+After reviewing a comparison, users can read a learning summary about the detected indicators and what the example demonstrates. When the optional on-device writing assistant is available, it reads the original subject, body, or request and rewrites that part in the chosen style (neutral, time-pressure, or low-pressure), staying on the email's own topic. If the model is unavailable, topic-aware prepared wording is used instead (or an error is shown when *Qwen required* is on). Sender, link, attachment, signature, and greeting examples use controlled, predefined wording.
 
 AI-generated learning guidance is identified in the interface and may be incomplete. It is separate from the trained classifier's results and should not be treated as proof that an email is legitimate. For unexpected requests, verify information directly through a trusted service or contact method.
 
