@@ -24,7 +24,7 @@ backend/model/*.safetensors
 
 # Gmail OAuth credentials
 backend/credentials.json
-backend/token.json*
+backend/token*.json
 backend/.env
 
 # Local environment and secrets
