@@ -25,7 +25,7 @@ import {
 } from "lucide-react";
 
 import type { Email } from "../data/mockEmails";
-import { runWhatIf, type WhatIfResponse } from "../api";
+import { runWhatIf, saveLabSession, getHistoryStatus, type WhatIfResponse, type LabSessionSnapshot } from "../api";
 import { buildLearningSummary } from "../data/learningSummary";
 import {
   buildFinalSessionSummary,
@@ -34,6 +34,7 @@ import {
 import {
   buildWhatIfRequest,
   getLabOptions,
+  getSavedLabOption,
   getOriginalPartValue,
   toApiPart,
   type EmailPart,
@@ -41,12 +42,14 @@ import {
 } from "../data/labTransformations";
 
 import WhatIfPanel from "./WhatIfPanel";
+import { FORCE_QWEN_CHANGED_EVENT, FORCE_QWEN_STORAGE_KEY, readForceQwenPreference } from "../data/forceQwenPreference";
 import CrossfadeContent from "./CrossfadeContent";
 import "../animations.css";
 
 type LearningLabProps = {
   email: Email;
   active?: boolean;
+  initialSession?: LabSessionSnapshot | null;
   onBack: () => void;
   onOpenMenu: () => void;
 };
@@ -204,7 +207,7 @@ function SelectableField({
       type="button"
       onClick={onClick}
       aria-pressed={selected}
-      className={`block w-full rounded-lg border px-3 py-2.5 text-left transition focus-visible:outline-2 focus-visible:outline-[#3157d5] ${
+      className={`block w-full min-w-0 rounded-lg border px-3 py-2.5 text-left transition focus-visible:outline-2 focus-visible:outline-[#3157d5] ${
         highlighted ? "lab-field-flash" : ""
       } ${
         selected
@@ -227,7 +230,7 @@ function SelectableField({
       <CrossfadeContent
         as="span"
         changeKey={`${selected ? "selected" : "unselected"}:${String(children)}`}
-        className="block whitespace-pre-line break-words text-sm leading-6 text-[#35415c]"
+        className="block min-w-0 whitespace-pre-line [overflow-wrap:anywhere] text-sm leading-6 text-[#35415c]"
       >
         {children}
       </CrossfadeContent>
@@ -238,22 +241,34 @@ function SelectableField({
 function LearningLab({
   email,
   active = true,
+  initialSession,
   onBack,
   onOpenMenu,
 }: LearningLabProps) {
   const [selectedPart, setSelectedPart] =
-    useState<EmailPart>("subject");
+    useState<EmailPart>(() => (initialSession?.selected_part as EmailPart) || "subject");
 
   // Only confirmed changes are stored; the original email prop never changes.
   const [changes, setChanges] = useState<
     Partial<Record<EmailPart, LabChange>>
-  >({});
+  >(() => {
+    const saved: Partial<Record<EmailPart, LabChange>> = {};
+    for (const item of initialSession?.changes || []) {
+      const part = item.part as EmailPart;
+      const matched = getSavedLabOption(part, item.id, email);
+      if (matched) saved[part] = matched;
+    }
+    return saved;
+  });
   const [experiment, setExperiment] =
-    useState<WhatIfResponse | null>(null);
+    useState<WhatIfResponse | null>(() => initialSession?.experiment || null);
+  const [labSaveStatus, setLabSaveStatus] = useState<string | null>(null);
+  const [historyEnabled, setHistoryEnabled] = useState(false);
   const [experimentLoading, setExperimentLoading] =
     useState(false);
   const [experimentError, setExperimentError] =
     useState<string | null>(null);
+  const [forceQwen, setForceQwen] = useState<boolean>(readForceQwenPreference);
 
   const [isolatedEffects, setIsolatedEffects] =
     useState<Record<string, IsolatedEffect>>({});
@@ -268,6 +283,10 @@ function LearningLab({
     useState<EmailPart | null>(null);
   const [summaryClosing, setSummaryClosing] =
     useState(false);
+
+  useEffect(() => {
+    getHistoryStatus().then(value => setHistoryEnabled(value.available && value.enabled)).catch(() => setHistoryEnabled(false));
+  }, []);
 
   const requestSequence = useRef(0);
   const inFlight = useRef<AbortController | null>(null);
@@ -553,7 +572,7 @@ function LearningLab({
       const controller = new AbortController();
       scoreRequests.current.set(change.id, controller);
       setScoringIds((previous) => [...previous, change.id]);
-      void runWhatIf(buildWhatIfRequest(email.id, [change]), controller.signal)
+      void runWhatIf({ ...buildWhatIfRequest(email.id, [change]), include_summary: false, ai_mode: forceQwen ? "require_qwen" : "automatic" }, controller.signal)
         .then((isolated) => {
           if (!controller.signal.aborted) recordIsolatedResult(change, isolated);
         })
@@ -569,6 +588,42 @@ function LearningLab({
         });
     }
   }
+
+  const changeForceQwen = useCallback((enabled: boolean) => {
+    // The mode affects generated text and independent scoring. Never keep
+    // previously measured scores after switching mode.
+    requestSequence.current += 1;
+    inFlight.current?.abort();
+    scoreRequests.current.forEach((controller) => controller.abort());
+    scoreRequests.current.clear();
+    effectsCache.current = {};
+    setIsolatedEffects({});
+    setScoringIds([]);
+    setChanges({});
+    setExperiment(null);
+    setExperimentError(null);
+    setExperimentLoading(false);
+    setShowLearningSummary(false);
+    setForceQwen(enabled);
+  }, []);
+
+  // Settings owns this preference; reset stale comparisons when it changes.
+  // The storage event also covers changes from another browser tab.
+  useEffect(() => {
+    const synchronize = () => {
+      const enabled = readForceQwenPreference();
+      if (enabled !== forceQwen) changeForceQwen(enabled);
+    };
+    const onStorage = (event: StorageEvent) => {
+      if (event.key === FORCE_QWEN_STORAGE_KEY || event.key === null) synchronize();
+    };
+    window.addEventListener(FORCE_QWEN_CHANGED_EVENT, synchronize);
+    window.addEventListener("storage", onStorage);
+    return () => {
+      window.removeEventListener(FORCE_QWEN_CHANGED_EVENT, synchronize);
+      window.removeEventListener("storage", onStorage);
+    };
+  }, [forceQwen, changeForceQwen]);
 
   function flashChangedField(part?: EmailPart) {
     if (!part) return;
@@ -626,7 +681,7 @@ function LearningLab({
 
     try {
       const result = await runWhatIf(
-        buildWhatIfRequest(email.id, nextApplied),
+        { ...buildWhatIfRequest(email.id, nextApplied), ai_mode: forceQwen ? "require_qwen" : "automatic" },
         controller.signal,
       );
       if (requestId !== requestSequence.current || controller.signal.aborted) return;
@@ -649,6 +704,13 @@ function LearningLab({
       setChanges(nextChanges);
       setExperiment(result);
       setShowLearningSummary(false);
+      if (historyEnabled) {
+        setLabSaveStatus("Saving lab...");
+        void saveLabSession({email, experiment: result,
+          changes: nextApplied.map(item => ({part: item.part, id: item.id})), selected_part: selectedPart})
+          .then(() => setLabSaveStatus("Saved to Lab History — you can continue later."))
+          .catch(reason => setLabSaveStatus(reason instanceof Error ? reason.message : "Could not save Lab History."));
+      }
       flashChangedField(changedPart);
       scoreChangesIndividually(nextApplied, result);
     } catch (error) {
@@ -767,7 +829,7 @@ function LearningLab({
                 Explore this email's components
               </h1>
               <p className="mt-2 text-sm text-[#788197]">
-                Inspect the email, try controlled changes, and compare the classifier's response.
+                Explore the email, try controlled examples, and see how the detection results change.
               </p>
             </div>
             {appliedChanges.length > 0 && (
@@ -831,7 +893,7 @@ function LearningLab({
           })}
         </nav>
 
-        <div className="grid gap-5 xl:grid-cols-[1.15fr_.85fr]">
+        <div className="grid min-w-0 gap-5 xl:grid-cols-[minmax(0,1.15fr)_minmax(0,0.85fr)]">
           {/* Stage 1: Explore the isolated email copy. */}
           <section
             id="lab-explore"
@@ -839,7 +901,7 @@ function LearningLab({
               stageRefs.current.explore = node;
             }}
             style={{ animationDelay: "150ms" }}
-            className={`${active ? "phishlab-lab-enter" : ""} scroll-mt-6 overflow-hidden rounded-2xl border border-[#dfe4eb] bg-white shadow-sm transition-[box-shadow,border-color] duration-500 ${sectionGlow("explore")}`}
+            className={`${active ? "phishlab-lab-enter" : ""} min-w-0 scroll-mt-6 overflow-hidden rounded-2xl border border-[#dfe4eb] bg-white shadow-sm transition-[box-shadow,border-color] duration-500 ${sectionGlow("explore")}`}
           >
             <div className="flex items-center justify-between border-b border-[#e8ebf1] bg-[#fafbfc] px-5 py-4">
               <div>
@@ -893,7 +955,7 @@ function LearningLab({
               stageRefs.current.investigate = node;
             }}
             style={{ animationDelay: "190ms" }}
-            className={`${active ? "phishlab-lab-enter phishlab-lab-investigate" : ""} scroll-mt-6 space-y-5 rounded-2xl border border-transparent transition-[box-shadow,border-color] duration-500 ${sectionGlow("investigate")}`}
+            className={`${active ? "phishlab-lab-enter phishlab-lab-investigate" : ""} min-w-0 scroll-mt-6 space-y-5 rounded-2xl border border-transparent transition-[box-shadow,border-color] duration-500 ${sectionGlow("investigate")}`}
           >
             <div className="rounded-2xl border border-[#e1e6ee] bg-white p-5 shadow-sm">
               <p className="text-[10px] font-bold uppercase tracking-wide text-[#6c56bd]">
@@ -1050,6 +1112,9 @@ function LearningLab({
             )}
           </div>
 
+          {labSaveStatus && <p role="status" className="mb-3 text-[11px] text-[#596579]">{labSaveStatus}</p>}
+          {!historyEnabled && <p className="mb-3 text-[11px] text-[#7b8497]">To resume this email later, enable Save Lab history in Settings → Data and privacy.</p>}
+          {initialSession && <p className="mb-3 text-[11px] font-medium text-[#3157d5]">Resumed from Lab History. Existing edits and results are restored; new edits run another What-If comparison.</p>}
           {/* The learning summary uses only edits that are still applied. */}
           <div className="mt-5 border-t border-[#dfe4f3] pt-5">
             <div className="flex flex-wrap items-center justify-between gap-3">

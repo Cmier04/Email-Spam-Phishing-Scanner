@@ -2,43 +2,55 @@
 import {
   useEffect,
   useState,
-  type ChangeEvent,
   type ReactNode,
 } from "react";
 
 import {
   Bell,
   BookOpen,
-  CalendarDays,
-  Download,
   Mail,
   Menu,
   RotateCcw,
   ScanLine,
   Settings2,
   ShieldAlert,
-  Trash2,
   type LucideIcon,
 } from "lucide-react";
 
 import {
+  ApiError,
   connectGmail,
   disconnectGmail,
   getGmailStatus,
+  importGmailOAuthClient,
   type GmailConnectionStatus,
 } from "../api";
+
+import DebuggingSettings from "./DebuggingSettings";
+import HistoryDataSettings from "./HistoryDataSettings";
 
 import {
   defaultSettings,
   loadSettings,
   saveSettings,
-  type RetentionPeriod,
   type SettingsPreferences,
 } from "../data/settingsPreferences";
 
 type SettingsPageProps = {
   onOpenMenu: () => void;
+  onGmailStatusChange?: (status: GmailConnectionStatus) => void;
+  onBackendError?: (message: string, retry: "gmail-status" | "connect" | "disconnect") => void;
 };
+
+// Preserve the teammate's original Gmail error handling. A configured
+// FastAPI backend may still reject Gmail OAuth for Gmail-specific reasons.
+function isBackendUnavailable(error: unknown): error is ApiError {
+  return error instanceof ApiError && (
+    error.status === 0 ||
+    /^FastAPI returned HTTP \d+\.$/.test(error.message) ||
+    error.message === "FastAPI returned an invalid JSON response."
+  );
+}
 
 function SettingsSection({
   title,
@@ -121,6 +133,8 @@ function SettingToggle({
 
 function SettingsPage({
   onOpenMenu,
+  onGmailStatusChange,
+  onBackendError,
 }: SettingsPageProps) {
   // Preferences are saved locally, not to FastAPI.
   const [preferences, setPreferences] =
@@ -135,10 +149,17 @@ function SettingsPage({
 
     getGmailStatus(controller.signal)
       .then((status) => {
-        if (!controller.signal.aborted) setGmailStatus(status);
+        if (!controller.signal.aborted) {
+          setGmailStatus(status);
+          onGmailStatusChange?.(status);
+        }
       })
       .catch((error: unknown) => {
         if (!controller.signal.aborted) {
+          if (isBackendUnavailable(error) && onBackendError) {
+            onBackendError(error.message, "gmail-status");
+            return;
+          }
           setGmailUiError(
             error instanceof Error
               ? error.message
@@ -148,7 +169,7 @@ function SettingsPage({
       });
 
     return () => controller.abort();
-  }, []);
+  }, [onGmailStatusChange, onBackendError]);
 
   useEffect(() => {
     if (gmailStatus?.state !== "connecting") return;
@@ -159,6 +180,7 @@ function SettingsPage({
         .then((status) => {
           if (!controller.signal.aborted) {
             setGmailStatus(status);
+            onGmailStatusChange?.(status);
             if (status.state !== "connecting") {
               setGmailActionPending(false);
             }
@@ -167,6 +189,10 @@ function SettingsPage({
         .catch((error: unknown) => {
           if (!controller.signal.aborted) {
             setGmailActionPending(false);
+            if (isBackendUnavailable(error) && onBackendError) {
+              onBackendError(error.message, "gmail-status");
+              return;
+            }
             setGmailUiError(
               error instanceof Error
                 ? error.message
@@ -180,22 +206,43 @@ function SettingsPage({
       controller.abort();
       window.clearInterval(poll);
     };
-  }, [gmailStatus?.state]);
+  }, [gmailStatus?.state, onGmailStatusChange, onBackendError]);
 
   async function handleGmailAction() {
+    const disconnecting = Boolean(gmailStatus?.connected || gmailStatus?.state === "connecting");
     setGmailActionPending(true);
     setGmailUiError(null);
     try {
-      const status = gmailStatus?.connected || gmailStatus?.state === "connecting"
+      const status = disconnecting
         ? await disconnectGmail()
         : await connectGmail();
       setGmailStatus(status);
+      onGmailStatusChange?.(status);
     } catch (error) {
-      setGmailUiError(
-        error instanceof Error
-          ? error.message
-          : "The Gmail account action failed."
-      );
+      if (isBackendUnavailable(error) && onBackendError) {
+        onBackendError(error.message, disconnecting ? "disconnect" : "connect");
+      } else {
+        setGmailUiError(
+          error instanceof Error
+            ? error.message
+            : "The Gmail account action failed."
+        );
+      }
+    } finally {
+      setGmailActionPending(false);
+    }
+  }
+
+  async function handleOauthClientFile(file: File | undefined) {
+    if (!file) return;
+    setGmailActionPending(true);
+    setGmailUiError(null);
+    try {
+      const status = await importGmailOAuthClient(file);
+      setGmailStatus(status);
+      onGmailStatusChange?.(status);
+    } catch (error) {
+      setGmailUiError(error instanceof Error ? error.message : "Could not import the Google OAuth client JSON.");
     } finally {
       setGmailActionPending(false);
     }
@@ -309,9 +356,23 @@ function SettingsPage({
                   )}
 
                   {gmailStatus && !gmailStatus.credentials_configured && (
-                    <p className="mt-1 text-[11px] text-[#9a6a16]">
-                      Gmail OAuth credentials are not configured in the backend.
-                    </p>
+                    <div className="mt-3 space-y-2 rounded-lg border border-[#f1e2bf] bg-[#fffaf0] p-3">
+                      <p className="text-[11px] leading-5 text-[#805e17]">
+                        Google OAuth Desktop credentials are missing. Import the <strong>Desktop application</strong>
+                        OAuth client JSON from Google Cloud to connect Gmail. Installing google-auth-oauthlib
+                        alone does not create this client file. If your PhishLab installer includes the client,
+                        no manual import should be needed.
+                      </p>
+                      <label className="inline-flex cursor-pointer items-center rounded-lg border border-[#d9e1f2] bg-white px-3 py-2 text-[11px] font-semibold text-[#3157d5] hover:bg-[#f3f6ff]">
+                        Import Desktop OAuth JSON
+                        <input type="file" accept=".json,application/json" className="sr-only"
+                          disabled={gmailActionPending}
+                          onChange={(event) => {
+                            void handleOauthClientFile(event.currentTarget.files?.[0]);
+                            event.currentTarget.value = "";
+                          }} />
+                      </label>
+                    </div>
                   )}
                 </div>
               </div>
@@ -358,45 +419,7 @@ function SettingsPage({
               onToggle={() => toggle("showLearningSuggestions")}
             />
 
-            <div className="flex flex-wrap items-center justify-between gap-4 py-4">
-              <div className="flex items-start gap-3">
-                <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-[#f0f3f8] text-[#687288]">
-                  <CalendarDays size={17} />
-                </span>
 
-                <div>
-                  <label
-                    htmlFor="retention-period"
-                    className="text-xs font-semibold text-[#35405a]"
-                  >
-                    Scan history retention
-                  </label>
-
-                  <p className="mt-1 text-[11px] leading-5 text-[#8a92a4]">
-                    Saved preference only; automatic deletion is not active.
-                  </p>
-                </div>
-              </div>
-
-              <select
-                id="retention-period"
-                value={preferences.retentionDays}
-                onChange={(
-                  event: ChangeEvent<HTMLSelectElement>
-                ) =>
-                  updatePreferences({
-                    ...preferences,
-                    retentionDays:
-                      event.target.value as RetentionPeriod,
-                  })
-                }
-                className="rounded-lg border border-[#dfe4eb] bg-white px-3 py-2 text-xs font-medium text-[#596579] outline-none focus:border-[#8097df] focus:ring-2 focus:ring-[#e7ebfa]"
-              >
-                <option value="30">30 days</option>
-                <option value="90">90 days</option>
-                <option value="365">1 year</option>
-              </select>
-            </div>
           </SettingsSection>
 
           {/* Notifications */}
@@ -421,63 +444,10 @@ function SettingsPage({
             />
           </SettingsSection>
 
-          {/* Data and privacy */}
-          <SettingsSection
-            title="Data and privacy"
-            description="Data management will become available after backend integration."
-          >
-            <div className="flex flex-wrap items-center justify-between gap-4 border-b border-[#edf0f4] py-4">
-              <div className="flex items-start gap-3">
-                <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-[#f0f3f8] text-[#687288]">
-                  <Download size={17} />
-                </span>
+          <DebuggingSettings />
 
-                <div>
-                  <p className="text-xs font-semibold text-[#35405a]">
-                    Export scan history
-                  </p>
-
-                  <p className="mt-1 text-[11px] text-[#8a92a4]">
-                    Download analyzed records when history storage is connected.
-                  </p>
-                </div>
-              </div>
-
-              <button
-                type="button"
-                disabled
-                className="cursor-not-allowed rounded-lg border border-[#dfe4eb] bg-[#f7f8fa] px-3.5 py-2 text-[11px] font-semibold text-[#9aa2b0]"
-              >
-                Export
-              </button>
-            </div>
-
-            <div className="flex flex-wrap items-center justify-between gap-4 py-4">
-              <div className="flex items-start gap-3">
-                <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-[#fff0ed] text-[#c55243]">
-                  <Trash2 size={17} />
-                </span>
-
-                <div>
-                  <p className="text-xs font-semibold text-[#35405a]">
-                    Delete scan history
-                  </p>
-
-                  <p className="mt-1 text-[11px] text-[#8a92a4]">
-                    Deleting server records will require confirmation and backend support.
-                  </p>
-                </div>
-              </div>
-
-              <button
-                type="button"
-                disabled
-                className="cursor-not-allowed rounded-lg border border-[#f0d0ca] bg-[#fff8f7] px-3.5 py-2 text-[11px] font-semibold text-[#d09b92]"
-              >
-                Delete
-              </button>
-            </div>
-          </SettingsSection>
+          {/* Saved scan history and privacy controls */}
+          <HistoryDataSettings />
         </div>
 
         {/* Reset preferences */}

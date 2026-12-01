@@ -21,9 +21,61 @@ type WhatIfPanelProps = {
   error: string | null;
 };
 
-// These transformations are registered by FastAPI but currently return
-// an "unavailable" result because their metadata is not parsed separately.
-const unavailableIds = new Set(["link-placeholder", "attachment-label", "signature-fictional"]);
+const COMPARISON_PREVIEW_LENGTH = 240;
+
+type ComparisonSide = "original" | "modified";
+
+function ComparisonCard({
+  label,
+  value,
+  modified = false,
+  hasAppliedChange,
+  focused,
+  expanded,
+  onClick,
+}: {
+  label: string;
+  value: string;
+  modified?: boolean;
+  hasAppliedChange: boolean;
+  focused: boolean;
+  expanded: boolean;
+  onClick: () => void;
+}) {
+  const characters = Array.from(value);
+  const isLong = characters.length > COMPARISON_PREVIEW_LENGTH;
+  const displayed = isLong && !expanded
+    ? `${characters.slice(0, COMPARISON_PREVIEW_LENGTH).join("").trimEnd()}…`
+    : value;
+  const activeStyle = focused
+    ? "border-[#8097df] bg-[#f2f5ff] shadow-sm"
+    : modified && hasAppliedChange
+      ? "border-[#cbd5f5] bg-[#f4f6ff]"
+      : "border-[#e1e6ee] bg-white hover:border-[#bdc9e7]";
+
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      aria-pressed={focused}
+      aria-expanded={isLong ? expanded : undefined}
+      title={isLong ? (expanded ? "Click again to collapse" : focused ? "Click again to expand" : "Select, then click again to expand") : undefined}
+      className={`block w-full min-w-0 rounded-xl border p-3 text-left transition focus-visible:outline-2 focus-visible:outline-[#3157d5] ${activeStyle}`}
+    >
+      <span className={`mb-2 block text-[10px] font-bold uppercase ${modified ? "text-[#3157d5]" : "text-[#9299aa]"}`}>
+        {label}
+      </span>
+      <span className={`block min-w-0 whitespace-pre-line break-words [overflow-wrap:anywhere] text-xs leading-5 ${modified ? "text-[#35415c]" : "text-[#596579]"}`}>
+        {displayed || "—"}
+      </span>
+      {isLong && focused && (
+        <span className="mt-2 block text-[10px] font-semibold text-[#3157d5]">
+          {expanded ? "Click again to collapse" : "Click again to expand"}
+        </span>
+      )}
+    </button>
+  );
+}
 
 function signedPoints(value: number) {
   if (value > 0) return `+${value.toFixed(2)}`;
@@ -44,8 +96,32 @@ function WhatIfPanel({
   loading,
   error,
 }: WhatIfPanelProps) {
+  const selectedResult = experiment?.applied_transformations.find(
+    (item) => item.transformation_id === selected?.id,
+  );
   const heightRef = useRef<HTMLDivElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
+
+  // Compare cards are selected independently of the applied What-If change.
+  // Keying by content prevents expanded text carrying over to a new component.
+  const comparisonKey = `${title}:${originalValue}:${modifiedValue}`;
+  const [comparisonView, setComparisonView] = useState<{
+    key: string;
+    side: ComparisonSide | null;
+    expanded: boolean;
+  }>({ key: comparisonKey, side: null, expanded: false });
+  const focusedSide = comparisonView.key === comparisonKey ? comparisonView.side : null;
+  const expandedSide = comparisonView.key === comparisonKey && comparisonView.expanded
+    ? comparisonView.side
+    : null;
+
+  function handleComparisonClick(side: ComparisonSide) {
+    setComparisonView((current) =>
+      current.key === comparisonKey && current.side === side
+        ? { key: comparisonKey, side, expanded: !current.expanded }
+        : { key: comparisonKey, side, expanded: false }
+    );
+  }
 
   // Animate real content-size changes, including when new score cards appear.
   // The lab stays mounted while hidden; measure only when it is visible.
@@ -101,14 +177,19 @@ function WhatIfPanel({
 
       <div className="space-y-3 p-5">
         <p className="text-xs leading-5 text-[#7b8497]">
-          Apply a predefined transformation to this isolated email copy.
+          Explore how urgency, wording, and presentation can change the impression of an email. Choose a more suspicious, neutral, or less suspicious example. Your original message stays untouched.
         </p>
+        {selected && !options.some((option) => option.id === selected.id) && (
+          <p className="rounded-lg bg-[#f5f7fd] p-3 text-[11px] text-[#657087]">
+            Previously saved example: {selected.title}. Select a new option to replace it, or undo it below.
+          </p>
+        )}
         <CrossfadeContent changeKey={title} contentClassName="space-y-3">
         {options.map((option) => (
           <button
             key={option.id}
             type="button"
-            disabled={loading || unavailableIds.has(option.id)}
+            disabled={loading}
             onClick={() => {
               if (selected?.id === option.id) {
                 onReset();
@@ -125,17 +206,17 @@ function WhatIfPanel({
           >
             <span className="flex items-start justify-between gap-3">
               <span className="text-xs font-semibold text-[#35415c]">{option.title}</span>
-              {unavailableIds.has(option.id) && (
-                <span className="rounded-full bg-[#f0f2f6] px-2 py-1 text-[9px] font-semibold text-[#788197]">Coming later</span>
+              {option.scope === "Metadata only" && ["link", "attachment", "signature"].includes(option.part) && (
+                <span className="rounded-full bg-[#f0f2f6] px-2 py-1 text-[9px] font-semibold text-[#788197]">Preview only</span>
               )}
               {selected?.id === option.id && (
                 <span className="phishlab-whatif-applied rounded-full bg-[#e9f7f0] px-2 py-1 text-[9px] font-bold text-[#277c58]">Applied</span>
               )}
             </span>
-            <span className="mt-2 block text-[11px] leading-5 text-[#7b8497]">{option.description}{unavailableIds.has(option.id) ? " This component is not separately available in the current backend." : ""}</span>
+            <span className="mt-2 block text-[11px] leading-5 text-[#7b8497]">{option.description}</span>
             <span className="mt-3 flex flex-wrap gap-2">
-              <span className="rounded-md bg-[#f0f2f6] px-2 py-1 text-[9px] text-[#657087]">{option.kind}</span>
-              <span className="rounded-md bg-[#eef2ff] px-2 py-1 text-[9px] text-[#3157d5]">{option.scope}</span>
+              <span className="rounded-md bg-[#eef2ff] px-2 py-1 text-[9px] font-semibold text-[#3157d5]">{option.direction}</span>
+              <span className="rounded-md bg-[#f0f2f6] px-2 py-1 text-[9px] text-[#657087]">{option.scope}</span>
             </span>
           </button>
         ))}
@@ -151,32 +232,47 @@ function WhatIfPanel({
             </button>
           )}
         </div>
+        <p className="mt-1 text-[10px] text-[#8a92a4]">
+          Select a card, then click it again to expand or collapse long text.
+        </p>
+        {selectedResult?.applied && selectedResult.generation_method === "local_ai" && (
+          <p className="mt-2 text-[10px] font-medium text-[#657087]">This example was rewritten with the writing assistant.</p>
+        )}
         <CrossfadeContent
-          changeKey={`${title}:${originalValue}:${modifiedValue}`}
+          changeKey={comparisonKey}
           className="mt-3"
-          contentClassName="grid gap-3 sm:grid-cols-2"
+          contentClassName="grid min-w-0 gap-3 sm:grid-cols-2"
         >
-          <div className="rounded-xl border border-[#e1e6ee] bg-white p-3">
-            <p className="mb-2 text-[10px] font-bold uppercase text-[#9299aa]">Original</p>
-            <p className="break-words whitespace-pre-line text-xs leading-5 text-[#596579]">{originalValue}</p>
-          </div>
-          <div className={`rounded-xl border p-3 ${selected ? "border-[#cbd5f5] bg-[#f4f6ff]" : "border-[#e1e6ee] bg-white"}`}>
-            <p className="mb-2 text-[10px] font-bold uppercase text-[#3157d5]">Modified copy</p>
-            <p className="break-words whitespace-pre-line text-xs leading-5 text-[#35415c]">{modifiedValue}</p>
-          </div>
+          <ComparisonCard
+            label="Original"
+            value={originalValue}
+            hasAppliedChange={Boolean(selected)}
+            focused={focusedSide === "original"}
+            expanded={expandedSide === "original"}
+            onClick={() => handleComparisonClick("original")}
+          />
+          <ComparisonCard
+            label="Modified copy"
+            value={modifiedValue}
+            modified
+            hasAppliedChange={Boolean(selected)}
+            focused={focusedSide === "modified"}
+            expanded={expandedSide === "modified"}
+            onClick={() => handleComparisonClick("modified")}
+          />
         </CrossfadeContent>
 
         <div className="mt-4 rounded-xl border border-[#dce3f5] bg-white p-4" aria-live="polite" aria-busy={loading}>
           <div className="flex flex-wrap items-center justify-between gap-2">
             <h3 className="text-xs font-bold text-[#35415c]">Detection comparison</h3>
             <span className="rounded-full bg-[#e9f7f0] px-2 py-1 text-[9px] font-bold uppercase text-[#277c58]">
-              Real classifier
+              Before &amp; after
             </span>
           </div>
 
           {error && <p className="mt-4 rounded-lg bg-[#fff1f1] p-3 text-xs text-[#a33a3a]" role="alert">{error}</p>}
           {!loading && !experiment && !error && (
-            <p className="mt-4 text-xs leading-5 text-[#7b8497]">Choose a transformation to run a real before-and-after prediction.</p>
+            <p className="mt-4 text-xs leading-5 text-[#7b8497]">Choose a change to compare the original message with your learning example.</p>
           )}
           {experiment && (
             <>
@@ -196,7 +292,7 @@ function WhatIfPanel({
             <div className="mt-3" role="status">
               <p className="flex items-center gap-2 text-[10px] leading-5 text-[#657087]">
                 <LoaderCircle size={14} className="animate-spin motion-reduce:animate-none" />
-                Running the trained model...
+                Preparing your example and comparing the results...
               </p>
               {/* Indeterminate activity, not a simulated probability. */}
               <div aria-hidden="true" className="mt-2 h-1 overflow-hidden rounded-full bg-[#e5e9f1]">
@@ -209,13 +305,19 @@ function WhatIfPanel({
             </p>
           ) : null}
           </CrossfadeContent>
-          {experiment && experiment.warnings.length > 0 && (
-            <ul className="mt-3 list-disc space-y-1 rounded-lg bg-[#fff8e8] p-3 pl-7 text-[10px] leading-5 text-[#805b16]">
-              {experiment.warnings.map((warning) => <li key={warning}>{warning}</li>)}
-            </ul>
+          {experiment && experiment.applied_transformations.some((change) => change.applied && !change.affects_classifier) && (
+            <p className="mt-3 text-[10px] leading-5 text-[#68758b]">
+              Display-only changes help you spot visual cues, but they are not part of the text-based detection score.
+            </p>
+          )}
+          {experiment && experiment.applied_transformations.some((change) => change.generation_method === "fallback") && (
+            <p className="mt-2 text-[10px] leading-5 text-[#68758b]">
+              A standard example was used because the writing assistant was unavailable.
+            </p>
           )}
         </div>
       </div>
+
         </div>
       </div>
     </section>
