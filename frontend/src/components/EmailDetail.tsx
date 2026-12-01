@@ -1,6 +1,9 @@
 
 import { useState } from "react";
+import type { LabSession } from "../api";
+import ClassificationFeedbackDialog from "./ClassificationFeedbackDialog";
 import LearningLab from "./LearningLab";
+import { withHeaderCrossfade } from "../data/headerCrossfade";
 
 import {
   ArrowLeft,
@@ -18,6 +21,7 @@ type EmailDetailProps = {
   email: Email;
   onBack: () => void;
   onOpenMenu: () => void;
+  resumedLab?: LabSession | null;
 };
 
 const toneStyles: Record<Email["tone"], string> = {
@@ -32,35 +36,38 @@ function EmailDetail({
   email,
   onBack,
   onOpenMenu,
+  resumedLab,
 }: EmailDetailProps) {
-  const [labActive, setLabActive] = useState(false);
-  const isThreat = email.classification === "Potential threat";
+  const [labActive, setLabActive] = useState(Boolean(resumedLab));
+  const [reportOpen, setReportOpen] = useState(false);
+  const isThreat = 
+    email.classification === "Potential threat";
 
-  // Keep both views mounted so local What-If changes survive tab switches.
+  // Keep both views mounted so What-If changes survive tab switches.
   return (
     <>
       <div className={labActive ? "hidden" : ""}>
       {/* Header and back navigation */}
-      <header className="flex min-h-[72px] flex-wrap items-center justify-between gap-3 border-b border-[#e4e8ef] bg-white px-5 py-3 md:px-8">
+      <header className={`${labActive ? "" : "phishlab-topbar-enter"} flex min-h-[72px] flex-wrap items-center justify-between gap-3 border-b border-[#e4e8ef] bg-white px-5 py-3 md:px-8`}>
         <div className="flex items-center gap-3">
           <button type="button" onClick={onOpenMenu} aria-label="Open navigation menu" className="text-[#596579] lg:hidden"><Menu size={20} /></button>
           <button type="button" onClick={onBack} className="flex items-center gap-2 text-sm font-semibold text-[#596579] hover:text-[#3157d5]"><ArrowLeft size={17} /> Back to dashboard</button>
         </div>
         <div className="ml-auto flex shrink-0 rounded-lg bg-[#f0f2f6] p-1">
           <span className="rounded-md bg-white px-3 py-1.5 text-[11px] font-semibold text-[#28334f] shadow-sm">Original email</span>
-          <button type="button" onClick={() => setLabActive(true)} className="flex items-center gap-1.5 rounded-md px-3 py-1.5 text-[11px] font-semibold text-[#788197] hover:text-[#3157d5]"><FlaskConical size={14} /> Learning Lab</button>
+          <button type="button" onClick={() => withHeaderCrossfade(() => setLabActive(true))} className="flex items-center gap-1.5 rounded-md px-3 py-1.5 text-[11px] font-semibold text-[#788197] hover:text-[#3157d5]"><FlaskConical size={14} /> Learning Lab</button>
         </div>
       </header>
 
-      <div className="mx-auto max-w-[1120px] px-5 py-8 md:px-8">
+      <div className={`${labActive ? "" : "phishlab-email-stagger"} mx-auto w-full max-w-[1280px] px-5 py-8 md:px-8`}>
         {/* Email title and classification */}
-        <div className="mb-6 flex flex-wrap items-start justify-between gap-4">
-          <div>
+        <div className="mb-6 flex min-w-0 flex-wrap items-start justify-between gap-4">
+          <div className="min-w-0 flex-1">
             <p className="mb-2 text-xs font-semibold uppercase tracking-widest text-[#9299aa]">
               Email analysis
             </p>
 
-            <h1 className="max-w-3xl text-2xl font-bold tracking-tight text-[#17213c]">
+            <h1 className="max-w-3xl [overflow-wrap:anywhere] text-2xl font-bold tracking-tight text-[#17213c]">
               {email.subject}
             </h1>
           </div>
@@ -76,9 +83,9 @@ function EmailDetail({
           </span>
         </div>
 
-        <div className="grid gap-5 xl:grid-cols-[1.55fr_.85fr]">
+        <div className="grid min-w-0 gap-5 xl:grid-cols-[minmax(0,1.65fr)_minmax(300px,0.85fr)]">
           {/* Left column: email content */}
-          <section className="rounded-2xl border border-[#e3e7ee] bg-white shadow-sm">
+          <section className="min-w-0 rounded-2xl border border-[#e3e7ee] bg-white shadow-sm">
             <div className="border-b border-[#e8ebf1] p-6">
               <div className="flex items-start gap-4">
                 <div
@@ -88,7 +95,7 @@ function EmailDetail({
                 </div>
 
                 <div className="min-w-0">
-                  <p className="font-semibold text-[#202a44]">
+                  <p className="[overflow-wrap:anywhere] font-semibold text-[#202a44]">
                     {email.sender}
                   </p>
 
@@ -97,24 +104,26 @@ function EmailDetail({
                   </p>
 
                   <p className="mt-1 text-xs text-[#9ba2b1]">
-                    Example email · {email.time}
+                    {email.source === "gmail" ? "Gmail message" : "Training example"} · {email.time}
                   </p>
                 </div>
               </div>
             </div>
 
             {/* Displayed message is read-only. */}
-            <div className="p-6 md:p-8">
-              <p className="mb-5 text-[15px] leading-7 text-[#39445d]">
-                {email.greeting ?? "Hello,"}
-              </p>
+            <div className="min-w-0 p-6 md:p-8">
+              {email.greeting && (
+                <p className="mb-5 [overflow-wrap:anywhere] text-[15px] leading-7 text-[#39445d]">
+                  {email.greeting}
+                </p>
+              )}
 
-              <p className="mb-5 whitespace-pre-line text-[15px] leading-7 text-[#39445d]">
+              <p className="mb-5 min-w-0 whitespace-pre-wrap [overflow-wrap:anywhere] text-[15px] leading-7 text-[#39445d]">
                 {email.body ?? email.preview}
               </p>
 
               {email.request && (
-                <p className="mb-5 text-[15px] leading-7 text-[#39445d]">
+                <p className="mb-5 [overflow-wrap:anywhere] text-[15px] leading-7 text-[#39445d]">
                   {email.request}
                 </p>
               )}
@@ -126,7 +135,7 @@ function EmailDetail({
                     type="button"
                     disabled
                     title="Example action only - no link will open"
-                    className="cursor-not-allowed rounded-lg bg-[#3157d5] px-5 py-2.5 text-sm font-semibold text-white opacity-60"
+                    className="max-w-full cursor-not-allowed rounded-lg bg-[#3157d5] px-5 py-2.5 [overflow-wrap:anywhere] text-sm font-semibold text-white opacity-60"
                   >
                     {email.actionLabel}
                   </button>
@@ -138,7 +147,7 @@ function EmailDetail({
               )}
 
               {email.attachment && (
-                <div className="mt-6 flex w-fit items-center gap-2 rounded-lg border border-[#e0e5ed] px-3 py-2 text-xs text-[#657087]">
+                <div className="mt-6 flex max-w-full flex-wrap items-center gap-2 rounded-lg border border-[#e0e5ed] px-3 py-2 [overflow-wrap:anywhere] text-xs text-[#657087]">
                   <Paperclip size={15} />
                   {email.attachment}
                   <span className="text-[#9aa2b2]">
@@ -148,7 +157,7 @@ function EmailDetail({
               )}
 
               {email.signature && (
-                <p className="mt-6 text-xs leading-5 text-[#6f798d]">
+                <p className="mt-6 [overflow-wrap:anywhere] text-xs leading-5 text-[#6f798d]">
                   {email.signature}
                 </p>
               )}
@@ -156,7 +165,7 @@ function EmailDetail({
           </section>
 
           {/* Right column: assessment and guidance */}
-          <div className="space-y-5">
+          <div className="min-w-0 space-y-5">
             <section
               className={`rounded-2xl border p-6 ${
                 isThreat
@@ -181,7 +190,7 @@ function EmailDetail({
 
                 <div>
                   <p className="text-xs text-[#7b8497]">
-                    Demo scan result
+                    {email.source === "gmail" ? "Gmail scan result" : "Demo scan result"}
                   </p>
 
                   <p className="font-bold text-[#202a44]">
@@ -190,7 +199,7 @@ function EmailDetail({
                 </div>
               </div>
 
-              <p className="text-sm leading-6 text-[#596579]">
+              <p className="[overflow-wrap:anywhere] text-sm leading-6 text-[#596579]">
                 {isThreat
                   ? "This message is labeled as a potential threat. Review unexpected requests carefully and verify them independently."
                   : "This message is labeled as legitimate. Always check unexpected requests, even when a message seems familiar."}
@@ -267,7 +276,7 @@ function EmailDetail({
 
               <button
                 type="button"
-                onClick={() => setLabActive(true)}
+                onClick={() => withHeaderCrossfade(() => setLabActive(true))}
                 className="flex w-full items-center justify-center gap-2 rounded-lg bg-[#3157d5] py-2.5 text-xs font-semibold text-white transition hover:bg-[#294ac0]"
               >
                 <FlaskConical size={15} />
@@ -275,14 +284,9 @@ function EmailDetail({
               </button>
             </section>
 
-            {/* Feedback will be implemented later. */}
-            <button
-              type="button"
-              disabled
-              className="flex w-full cursor-not-allowed items-center justify-center gap-2 rounded-xl border border-[#dfe3eb] bg-white py-3 text-sm font-semibold text-[#596579] opacity-60"
-            >
-              <Flag size={16} />
-              Report incorrect classification
+            <button type="button" onClick={() => setReportOpen(true)}
+              className="flex w-full items-center justify-center gap-2 rounded-xl bg-[#3157d5] px-4 py-3 text-sm font-semibold text-white transition hover:bg-[#284bc0] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#3157d5]">
+              <Flag size={16} /> Report incorrect classification
             </button>
           </div>
         </div>
@@ -291,10 +295,13 @@ function EmailDetail({
       <div className={labActive ? "" : "hidden"}>
         <LearningLab
           email={email}
-          onBack={() => setLabActive(false)}
+          active={labActive}
+          initialSession={resumedLab?.snapshot}
+          onBack={() => withHeaderCrossfade(() => setLabActive(false))}
           onOpenMenu={onOpenMenu}
         />
       </div>
+      {reportOpen && <ClassificationFeedbackDialog email={email} onClose={() => setReportOpen(false)}/>}
     </>
   );
 }
